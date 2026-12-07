@@ -37,16 +37,41 @@ function previewDemo(dayIso) {
   const data = report_(body, dayIso);
   const base = { hour: clock_(shift.startMs), total: 900, failed: 12 };
   const draft = draftSummary_(data, base, dayIso, shift, task);
+  const probe = approve_(testMessage_(shift, task));
   return {
     ...draft,
     demo: true,
+    testPreview: probe.markdown,
+    testApproval: probe.approval,
     markdown: "DỮ LIỆU MÔ PHỎNG · CHỈ XEM TRƯỚC\n\n" +
       draft.markdown.replace("_Nguồn: báo cáo SLA Telegram do người trực dán vào công cụ._",
         "_Nguồn: bộ số liệu mô phỏng để thử giao diện._")
   };
 }
 
+function testMessage_(shift, task) {
+  if (!task.subject.includes("[TEST]")) throw new Error("Chỉ đăng kiểm thử trên task [TEST].");
+  return {
+    taskId: task.id, taskUrl: taskLink_(task.id),
+    markdown: "### [TEST] Kiểm tra đăng Activity từ web Trợ lý trực ca\n\n" +
+      "Xác minh web đọc đúng ô " + shift.cell + " và đăng vào task thử #" + task.id +
+      " của ca " + dayLabel_(shift.startMs) + " " + clock_(shift.startMs) + "–" +
+      clock_(shift.endMs) + ". Activity này chỉ kiểm tra kết nối và không chứa số liệu SLA."
+  };
+}
+
 function publishActivity(payload, approval) {
+  return publishDraft_(approval, () => buildDraft_(payload));
+}
+
+function publishTestActivity(dayIso, approval) {
+  return publishDraft_(approval, () => {
+    const { shift, task } = target_(date_(dayIso) + minutes_("19:00") * 60000);
+    return testMessage_(shift, task);
+  });
+}
+
+function publishDraft_(approval, resolveDraft) {
   if (!/^[0-9a-f-]{36}$/i.test(approval || "")) throw new Error("Hãy tạo và duyệt bản nháp trước.");
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
@@ -54,12 +79,14 @@ function publishActivity(payload, approval) {
     const cache = CacheService.getUserCache();
     const approved = cache.get(approval);
     if (!approved) throw new Error("Bản nháp đã hết hạn. Hãy tạo lại trước khi đăng.");
-    const draft = buildDraft_(payload);
+    const draft = resolveDraft();
     if (draftDigest_(draft) !== approved) {
       throw new Error("Báo cáo, Ticket hoặc mốc so sánh đã thay đổi. Hãy tạo bản nháp mới.");
     }
     cache.remove(approval);
     const path = "/api/v3/work_packages/" + draft.taskId + "/activities";
+    const existing = activities_(draft.taskId).find(item => item.comment?.raw?.trim() === draft.markdown);
+    if (existing) return { activityId: existing.id, taskUrl: draft.taskUrl };
     let posted;
     try {
       posted = request_(path, { comment: { raw: draft.markdown } });
@@ -146,7 +173,7 @@ function minutes_(clock) {
   return Number(match[1]) * 60 + Number(match[2]);
 }
 
-function rosterSlot_(rows, stamp, operator) {
+function rosterSlot_(rows, stamp, operator, allowNoShift = false) {
   const title = /\bTHÁNG\s+(\d{1,2})\/(\d{4})/.exec(rows[0]?.[0] || "");
   if (!title) throw new Error("Không nhận ra tiêu đề tháng trên lịch trực.");
   const month = Number(title[1]);
@@ -183,6 +210,7 @@ function rosterSlot_(rows, stamp, operator) {
       });
     }
   }
+  if (allowNoShift && shifts.length === 0) return null;
   if (shifts.length !== 1) throw new Error("Không tìm thấy một ca trực duy nhất của Duc Tran cho mốc này.");
   return shifts[0];
 }
@@ -300,9 +328,13 @@ function markdown_(data, baseline, iso, test) {
   return lines.join("\n");
 }
 
-function roster_() {
+function rosterRange_(a1) {
   const { rosterTab } = config_();
-  const range = "'" + rosterTab.replace(/'/g, "''") + "'!A1:I200";
+  return "'" + rosterTab.replace(/'/g, "''") + "'!" + a1;
+}
+
+function roster_() {
+  const range = rosterRange_("A1:I200");
   return Sheets.Spreadsheets.Values.get(ROSTER_ID_, range, {
     valueRenderOption: "FORMATTED_VALUE"
   }).values || [];

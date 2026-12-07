@@ -74,11 +74,80 @@ function starterDescription_(shift, handover) {
   ].join("\n");
 }
 
-function createdTaskResult_(task, shift, created) {
+function ticketCell_(cell) {
+  const result = Sheets.Spreadsheets.get(ROSTER_ID_, {
+    ranges: [rosterRange_(cell)],
+    fields: "sheets(properties(sheetId),data(rowData(values(userEnteredValue,formattedValue,hyperlink))))"
+  });
+  const sheet = result.sheets?.[0];
+  if (!Number.isInteger(sheet?.properties?.sheetId)) throw new Error("Không đọc được tab lịch trực.");
+  return { sheetId: sheet.properties.sheetId, value: sheet.data?.[0]?.rowData?.[0]?.values?.[0] };
+}
+
+function ticketSheetUrl_(sheetId, cell) {
+  return "https://docs.google.com/spreadsheets/d/" + ROSTER_ID_ +
+    "/edit#gid=" + sheetId + "&range=" + cell;
+}
+
+function previewDutyTicket(payload) {
+  const { shift } = dutySlot_(payload);
+  const ticket = ticketCell_(shift.cell);
+  return {
+    operator: OPERATOR_,
+    hours: clock_(shift.startMs) + "–" + clock_(shift.endMs),
+    tab: config_().rosterTab,
+    cell: shift.cell,
+    sheetUrl: ticketSheetUrl_(ticket.sheetId, shift.cell),
+    existing: shift.ticket,
+    occupied: Boolean(shift.ticket || ticket.value?.userEnteredValue)
+  };
+}
+
+function createdTaskResult_(task, shift, created, sheetId, ticketWritten = false) {
   return { taskId: task.id, taskUrl: taskLink_(task.id), ticketCell: shift.cell,
-    subject: task.subject, created, hasTicket: Boolean(/#?\d/.test(shift.ticket)),
-    sheetUrl: "https://docs.google.com/spreadsheets/d/" + ROSTER_ID_ + "/edit#gid=616345323&range=" + shift.cell,
-    ticketFormula: '=HYPERLINK("' + taskLink_(task.id) + '";"#' + task.id + '")' };
+    subject: task.subject, created, ticketWritten,
+    sheetUrl: ticketSheetUrl_(sheetId, shift.cell) };
+}
+
+function registerDutyTicket_(payload, task, shift, created) {
+  const id = "#" + task.id;
+  const url = taskLink_(task.id);
+  try {
+    const latest = dutySlot_(payload).shift;
+    if (latest.cell !== shift.cell || latest.endMs !== shift.endMs) {
+      throw new Error("Lịch trực đã thay đổi.");
+    }
+    const target = ticketCell_(shift.cell);
+    if (latest.ticket || target.value?.userEnteredValue) {
+      if (target.value?.formattedValue === id && target.value.hyperlink === url) {
+        return createdTaskResult_(task, shift, created, target.sheetId);
+      }
+      throw new Error("Ô Ticket đã có dữ liệu.");
+    }
+    const formula = '=HYPERLINK("' + url + '";"' + id + '")';
+    Sheets.Spreadsheets.Values.update({ values: [[formula]] }, ROSTER_ID_, rosterRange_(shift.cell), {
+      valueInputOption: "USER_ENTERED"
+    });
+    const verified = ticketCell_(shift.cell);
+    if (verified.value?.formattedValue !== id || verified.value.hyperlink !== url) {
+      throw new Error("Không xác minh được nhãn và liên kết vừa ghi.");
+    }
+    return createdTaskResult_(task, shift, created, verified.sheetId, true);
+  } catch (error) {
+    throw new Error("Task " + id + " đã có. Chưa xác nhận được Ticket tại " + shift.cell +
+      ". " + error.message + " Có thể thử lại để tìm lại task này.");
+  }
+}
+
+function runScheduledDutyTicket() {
+  const now = Utilities.formatDate(new Date(), TIME_ZONE_, "yyyy-MM-dd'T'HH:mm:ss");
+  const stamp = Date.parse(now + "Z");
+  const active = rosterSlot_(roster_(), stamp, OPERATOR_, true);
+  if (!active || active.ticket) return;
+  createDutyTask({
+    date: new Date(active.startMs).toISOString().slice(0, 10),
+    start: clock_(active.startMs)
+  });
 }
 
 function createDutyTask(payload) {
@@ -88,12 +157,15 @@ function createDutyTask(payload) {
     const { stamp, rows, shift } = dutySlot_(payload);
     const user = request_("/api/v3/users/me");
     if (user.name !== OPERATOR_ || !Number.isInteger(user.id)) throw new Error("Token không thuộc Duc Tran.");
-    if (shift.ticket && shift.ticket !== "Ticket") {
+    const ticket = ticketCell_(shift.cell);
+    if (shift.ticket) {
       const slot = rosterShift_(rows, stamp, OPERATOR_);
       const task = request_("/api/v3/work_packages/" + slot.taskId);
       verifyTask_(task, user, slot);
-      return createdTaskResult_(task, shift, false);
+      return createdTaskResult_(task, shift, false, ticket.sheetId);
     }
+
+    if (ticket.value?.userEnteredValue) throw new Error("Ô " + shift.cell + " đã có dữ liệu.");
 
     const project = dutyProject_();
     const own = task => task._links?.author?.href === "/api/v3/users/" + user.id &&
@@ -103,7 +175,7 @@ function createDutyTask(payload) {
     if (matches.length > 1) throw new Error("Có nhiều task của bạn khớp ca. Hãy xác nhận một task trong lịch.");
     if (matches.length === 1) {
       verifyTask_(matches[0], user, { ...shift, taskId: matches[0].id });
-      return createdTaskResult_(matches[0], shift, false);
+      return registerDutyTicket_(payload, matches[0], shift, false);
     }
 
     const type = collection_("/api/v3/projects/" + project + "/types?pageSize=100")
@@ -125,15 +197,17 @@ function createDutyTask(payload) {
     if (!Number.isInteger(result?.id)) throw new Error("OpenProject chưa trả về ID task.");
     const created = request_("/api/v3/work_packages/" + result.id);
     verifyTask_(created, user, { ...shift, taskId: created.id });
-    return createdTaskResult_(created, shift, true);
+    return registerDutyTicket_(payload, created, shift, true);
   } finally { lock.releaseLock(); }
 }
 
-function openingSections_(payload, shift) {
+function openingSections_(payload, shift, preShiftTest = false, nowStamp = shift.startMs) {
   const data = report_(payload.report, payload.date);
-  const early = shift.startMs - 30 * 60000;
-  if (data.stamp < early || data.stamp > shift.startMs) {
-    throw new Error("Báo cáo SLA đầu ca phải nằm trong 30 phút trước hoặc đúng giờ bắt đầu ca.");
+  const early = preShiftTest ? date_(payload.date) : shift.startMs - 30 * 60000;
+  const last = preShiftTest ? Math.min(nowStamp, shift.startMs - 1) : shift.startMs;
+  if (data.stamp < early || data.stamp > last) {
+    throw new Error(preShiftTest ? "Hãy dùng báo cáo thật đã có cùng ngày, trước giờ vào ca." :
+      "Báo cáo SLA đầu ca phải nằm trong 30 phút trước hoặc đúng giờ bắt đầu ca.");
   }
 
   const q = value => "`" + value + "`";
@@ -141,8 +215,11 @@ function openingSections_(payload, shift) {
   const rate = value => q(value.replace(".", ","));
   const when = clock_(shift.startMs) + " " + dayLabel_(shift.startMs);
   const sla = [
-    "### 2. SLA thời điểm start ca (" + q(when) + " — mốc chốt " + q(data.hour) +
-      ", lũy kế " + q("00:00 – " + data.hour) + ")",
+    "### 2. SLA thời điểm start ca (" + q(when) +
+      (preShiftTest ? ")" : " — mốc chốt " + q(data.hour) + ", lũy kế " + q("00:00 – " + data.hour) + ")"),
+    ...(preShiftTest ? ["- Chờ báo cáo SLA tại mốc vào ca.",
+      "- **[TEST] Số liệu thật trước ca:** Báo cáo Telegram mốc " + q(data.hour + " " + data.dateLabel) +
+      ", lũy kế " + q("00:00 – " + data.hour) + "."] : []),
     "- **Tổng hệ thống:** " + q(count(data.total) + " GD") + " · đã chốt " +
       q(count(data.closed) + " GD") + " · chưa chốt " + q(count(data.pending) + " GD") +
       ". Thành công **" + rate(data.success) + "** (" + q(count(data.closed - data.failed) + " GD") +
@@ -151,17 +228,24 @@ function openingSections_(payload, shift) {
       " · thành công " + rate(row.ok) + " · thất bại " + rate(row.error) + "."),
     "- **GD treo trên 10 phút:** " + q(count(data.stalled) + " GD") + "."
   ];
+  const groups = [...payload.report.matchAll(/^\s*(\d+)\s+\d+%\s+(NCC|WHN|SMM)\s+([^\r\n]+)/gm)];
+  if (groups.length) {
+    sla.push("- **Nhóm lỗi theo bot:** " + groups.map(g => q(g[1] + " GD") + " " +
+      g[3].trim() + " (" + g[2] + ")").join(", ") + ".");
+  }
   let stock;
   if (payload.stock?.trim()) {
     const lines = payload.stock.trim().replace(/\r\n/g, "\n").split("\n");
     const [label, hour] = match_(/^Tồn SIM du lịch inbound theo kho đối tác \(WHN\) — (\d{2}\/\d{2}) (\d{2}:\d{2})$/,
       lines[0], "tiêu đề báo cáo kho WHN");
     const stamp = date_(payload.date) + minutes_(hour) * 60000;
-    if (label !== data.dateLabel || stamp < early || stamp > shift.startMs) {
-      throw new Error("Báo cáo kho không nằm trong khung 30 phút quanh giờ bắt đầu ca.");
+    if (label !== data.dateLabel || stamp < early || stamp > last) {
+      throw new Error("Mốc báo cáo kho nằm ngoài khung thời gian đã chọn.");
     }
     const allStocked = lines.some(line => line.trim() === "Mọi ngăn kho đang bán đều đủ hàng.");
-    stock = "### 3. Tình trạng kho SIM Inbound thời điểm start ca (" + q(hour + " " + label) + ")\n" +
+    stock = "### 3. Tình trạng kho SIM Inbound thời điểm start ca (" + q(preShiftTest ? when : hour + " " + label) + ")\n" +
+      (preShiftTest ? "- Chờ báo cáo kiểm tra kho tại mốc vào ca.\n- **[TEST] Báo cáo kho thật trước ca:** " +
+        q(hour + " " + label) + ".\n" : "") +
       (allStocked ? "- Theo báo cáo WHN, mọi ngăn kho đang bán đều đủ hàng." :
         "- Đã nhận báo cáo WHN tại mốc này. Cần kiểm tra các cảnh báo kho trong báo cáo nguồn.");
   }
@@ -171,9 +255,15 @@ function openingSections_(payload, shift) {
 function openingDraft_(payload) {
   const stamp = startStamp_(payload);
   const now = Utilities.formatDate(new Date(), TIME_ZONE_, "yyyy-MM-dd'T'HH:mm:ss");
-  if (stamp > Date.parse(now + "Z")) throw new Error("Ca chưa bắt đầu.");
+  const nowStamp = Date.parse(now + "Z");
+  const preShiftTest = payload.preShiftTest === true;
+  if (!preShiftTest && stamp > nowStamp) throw new Error("Ca chưa bắt đầu. Có thể bật kiểm thử trước ca nếu Ticket là task [TEST].");
   const { shift, task } = target_(stamp);
   if (shift.startMs !== stamp) throw new Error("Hãy chọn đúng giờ bắt đầu ca.");
+  if (preShiftTest && (!task.subject.includes("[TEST]") ||
+      date_(payload.date) !== Date.parse(now.slice(0,10) + "T00:00:00Z"))) {
+    throw new Error("Chỉ kiểm thử trước ca trên task [TEST] của ngày hiện tại.");
+  }
   const saved = task.description?.raw || "";
   const base = saved.trim() ? saved : starterDescription_(shift, priorDuty_(dutyProject_(), shift));
   const matches = [...base.matchAll(/^### ([1-4])\. /gm)];
@@ -181,7 +271,7 @@ function openingDraft_(payload) {
     throw new Error("Mô tả task chưa theo mẫu bốn mục. Hãy chuẩn hóa mô tả trước khi cập nhật tự động.");
   }
   const blocks = matches.map((item, i) => base.slice(item.index, matches[i+1]?.index ?? base.length).trimEnd());
-  const sections = openingSections_(payload, shift);
+  const sections = openingSections_(payload, shift, preShiftTest, nowStamp);
   if (blocks[1].includes("- Chờ báo cáo SLA tại mốc vào ca.")) blocks[1] = sections.sla;
   else if (blocks[1] !== sections.sla) {
     throw new Error("Mục SLA đã có số liệu. Hãy giữ báo cáo hiện tại hoặc cập nhật trực tiếp trên task.");
@@ -200,6 +290,33 @@ function openingDraft_(payload) {
 function previewOpening(payload) {
   const result = openingDraft_(payload);
   return result.unchanged ? result : approve_(result);
+}
+
+function previewOpeningDemo(payload) {
+  const stamp = startStamp_(payload);
+  const { shift, task } = target_(stamp);
+  if (shift.startMs !== stamp || !task.subject.includes("[TEST]")) {
+    throw new Error("Xem thử cần task [TEST] gắn đúng giờ bắt đầu ca.");
+  }
+  const label = dayLabel_(stamp);
+  const hour = clock_(stamp);
+  const report = [
+    "SLA PQ (SMM) theo giờ · theo dịch vụ · " + label + " (tính đến " + hour + ")",
+    "Tổng 100 GD · chốt 100 · chưa chốt 0",
+    "Thành công 99.0% · thất bại 1.0%",
+    "vina_data 98 99.0% 1.0%",
+    "sim_inbound 1 100.0% 0.0%",
+    "sim_outbound 1 100.0% 0.0%",
+    "GD TREO (chưa chốt > 10 phút): 0",
+    "NHÓM LỖI · 1 GD thất bại (NCC 1)"
+  ].join("\n");
+  const sections = openingSections_({ date: payload.date, report }, shift);
+  const blocks = starterDescription_(shift, null).split("\n\n");
+  blocks[0] = "### 1. Bàn giao từ ca trước\n- Chờ bàn giao thật khi vào ca.";
+  blocks[1] = sections.sla;
+  return { kind: "opening", demo: true, taskId: task.id, taskUrl: taskLink_(task.id),
+    shift: shift.label, ticketCell: shift.cell, dateLabel: label, reportHour: hour, baselineHour: "",
+    markdown: "DỮ LIỆU MÔ PHỎNG · CHỈ XEM TRƯỚC\n\n" + blocks.join("\n\n") };
 }
 
 function publishOpening(payload, approval) {

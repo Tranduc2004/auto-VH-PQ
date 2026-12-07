@@ -85,14 +85,14 @@ class TelegramReaderTests(unittest.TestCase):
                     else:
                         os.environ[key] = val
 
-    def test_cli_exposes_only_read_only_subcommands(self) -> None:
-        """Verify telegram_reader CLI never exposes send, edit, delete, or admin actions."""
+    def test_cli_exposes_only_supported_subcommands(self) -> None:
+        """Verify the fixed SLA request is the only message-sending command."""
         parser = telegram_reader.build_parser()
         subparsers_actions = [
             action for action in parser._actions if hasattr(action, "choices") and action.choices
         ]
         commands = set(subparsers_actions[0].choices.keys())
-        self.assertEqual(commands, {"check", "login", "read", "download-csv"})
+        self.assertEqual(commands, {"check", "login", "read", "download-csv", "request-sla"})
 
     def test_sender_matches_bot(self) -> None:
         """Verify bot sender filtering matches username or first_name case-insensitively."""

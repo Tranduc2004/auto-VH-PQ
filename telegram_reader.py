@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Read-only, whitelist-locked Telegram reader for reading AniPmBot output in VH_PQ."""
+"""Read AniPmBot reports and optionally request an SLA snapshot in VH_PQ."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import json
 import os
+import re
 import sys
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -17,6 +19,7 @@ from openproject_cli import load_dotenv
 VN_TZ = timezone(timedelta(hours=7))
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_SESSION_PATH = BASE_DIR / "telegram_vhpq.session"
+SLA_BOT_USERNAMES = frozenset({"anipmbot", "anipm_bot"})
 
 
 class TelegramReaderError(RuntimeError):
@@ -305,10 +308,63 @@ async def _run_download_csv(
         await client.disconnect()
 
 
+async def _request_sla(cfg, session_path):
+    """Send one fixed command and return a fresh report with its original cutoff."""
+    if not session_path.is_file():
+        raise TelegramReaderError("Chưa có phiên Telegram trên Mac.")
+    if (cfg["allowed_group"].casefold(), cfg["allowed_bot"].casefold()) != ("vh_pq", "anipm_bot"):
+        raise TelegramReaderError("Lệnh SLA chỉ được bật cho VH_PQ và @anipm_bot.")
+
+    client = _create_client(cfg, session_path)
+    async with client:
+        if not await client.is_user_authorized():
+            raise TelegramReaderError("Phiên Telegram chưa xác thực hoặc đã hết hạn.")
+        dialogs = await client.get_dialogs()
+        groups = [dialog for dialog in dialogs if dialog.is_group and dialog.name == "VH_PQ"]
+        if len(groups) != 1:
+            raise TelegramReaderError("Không xác định được duy nhất group VH_PQ.")
+        target = groups[0].entity
+        command = "pq/sla service"
+        minute_ago = datetime.now(timezone.utc) - timedelta(minutes=1)
+        async for message in client.iter_messages(target, search=command, from_user="me", limit=10):
+            if message.raw_text.strip() == command and message.date >= minute_ago:
+                raise TelegramReaderError("Vừa gửi lệnh SLA trong VH_PQ. Hãy chờ bot trả kết quả.")
+
+        sent = await client.send_message(target, command)
+        deadline = asyncio.get_running_loop().time() + 45
+        while asyncio.get_running_loop().time() < deadline:
+            async for message in client.iter_messages(target, min_id=sent.id, limit=50):
+                sender = await message.get_sender()
+                username = (getattr(sender, "username", None) or "").casefold()
+                if not getattr(sender, "bot", False) or username not in SLA_BOT_USERNAMES:
+                    continue
+                header = re.fullmatch(
+                    r"SLA PQ \(SMM\) theo giờ · theo dịch vụ · (\d{2}/\d{2}) \(tính đến (\d{2}:\d{2})\)",
+                    (message.raw_text or "").partition("\n")[0],
+                )
+                if not header or (message.reply_to_msg_id and message.reply_to_msg_id != sent.id):
+                    continue
+                received = message.date.astimezone(VN_TZ)
+                if header[1] != received.strftime("%d/%m"):
+                    continue
+                try:
+                    cutoff = datetime.fromisoformat(received.date().isoformat() + "T" + header[2]).replace(tzinfo=VN_TZ)
+                except ValueError:
+                    continue
+                sent_minute = sent.date.astimezone(VN_TZ).replace(second=0, microsecond=0)
+                if sent_minute <= cutoff <= received:
+                    return {
+                        "group": "VH_PQ", "sender": "anipm_bot", "messageId": message.id,
+                        "date": cutoff.date().isoformat(), "hour": header[2], "report": message.raw_text,
+                    }
+            await asyncio.sleep(3)
+    raise TelegramReaderError("Đã gửi lệnh SLA nhưng chưa thấy báo cáo mới phù hợp. Hãy xem trong VH_PQ.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser for telegram_reader."""
     parser = argparse.ArgumentParser(
-        description="CLI chỉ-đọc lấy tin nhắn & CSV từ group Telegram whitelist (VH_PQ)."
+        description="Đọc báo cáo AniPmBot từ VH_PQ và yêu cầu SLA theo dịch vụ."
     )
     parser.add_argument("--env-file", help="Đường dẫn file .env tuỳ chỉnh")
     parser.add_argument(
@@ -320,6 +376,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("check", help="Kiểm tra cấu hình .env, session và quyền đọc group whitelist")
     sub.add_parser("login", help="Đăng nhập Telegram lần đầu trong Terminal để tạo .session")
+    sub.add_parser("request-sla", help="Gửi pq/sla service một lần trong VH_PQ và chờ phản hồi mới")
 
     read_p = sub.add_parser("read", help="Đọc tin nhắn gần nhất trong group whitelist")
     read_p.add_argument("--limit", type=int, default=15, help="Số tin nhắn tối đa (mặc định 15)")
@@ -359,6 +416,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             out = asyncio.run(_run_check(cfg, session_path))
         elif args.command == "login":
             out = asyncio.run(_run_login(cfg, session_path))
+        elif args.command == "request-sla":
+            lock_path = session_path.with_suffix(".sla.lock")
+            with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600), "w") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise TelegramReaderError("Đang có một yêu cầu SLA chạy.") from exc
+                out = asyncio.run(_request_sla(cfg, session_path))
         elif args.command == "read":
             out = asyncio.run(
                 _run_read(

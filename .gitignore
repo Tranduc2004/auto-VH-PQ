@@ -3,6 +3,7 @@
 .venv/
 *.session
 *.session-journal
+*.sla.lock
 downloads/
 __pycache__/
 *.pyc

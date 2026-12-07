@@ -35,12 +35,20 @@ const cache = new Map();
 const items = [];
 let writes = 0;
 let taskWrites = 0;
+let ticketWrites = 0;
+let rejectTicketWrite = false;
+let now = "2026-12-07T19:15:00";
+const taskUrl = "https://tasks.phuongquan.vn/projects/van-hanh/work_packages/1722/activity";
 let descriptionWrites = 0;
 let foundTasks = [];
+const sourceUrl = "https://sla.example.test/report";
+const sourceProperties = { OPENPROJECT_API_TOKEN: "test-token" };
+const sourceReport = { group: "VH_PQ", sender: "anipm_bot", date, hour: "19:00", messageId: 42, report };
+let sourceResponse = 200;
 const ctx = vm.createContext({
-  PropertiesService: { getScriptProperties: () => ({getProperty: key => key === "OPENPROJECT_API_TOKEN" ? "test-token" : null}) },
+  PropertiesService: { getScriptProperties: () => ({getProperty: key => sourceProperties[key] ?? null}) },
   Utilities: {
-    getUuid: () => crypto.randomUUID(), formatDate: () => "2026-12-07T19:15:00",
+    getUuid: () => crypto.randomUUID(), formatDate: () => now,
     base64Encode: value => Buffer.from(value).toString("base64"),
     base64EncodeWebSafe: value => Buffer.from(value).toString("base64url"),
     computeDigest: (_, value) => crypto.createHash("sha256").update(value).digest(),
@@ -48,12 +56,33 @@ const ctx = vm.createContext({
   },
   CacheService: { getUserCache: () => ({ put: (k,v) => cache.set(k,v), get: k => cache.get(k), remove: k => cache.delete(k) }) },
   LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-  Sheets: { Spreadsheets: { Values: { get: (_, range, options) => {
+  Sheets: { Spreadsheets: {
+    get: (_, options) => {
+      assert.equal(options.ranges[0], "'T12-2026'!C5");
+      return {sheets: [{properties: {sheetId: 616345323}, data: [{rowData: [{values: roster[4][2] ?
+        [{userEnteredValue: {formulaValue: "existing"}, formattedValue: roster[4][2], hyperlink: taskUrl}] :
+        []}]}]}]};
+    },
+    Values: { get: (_, range, options) => {
     assert.equal(range, "'T12-2026'!A1:I200");
     assert.equal(options.valueRenderOption, "FORMATTED_VALUE");
     return {values: roster};
+  }, update: (body, _, range, options) => {
+    assert.equal(range, "'T12-2026'!C5");
+    assert.equal(options.valueInputOption, "USER_ENTERED");
+    assert.equal(body.values[0][0], '=HYPERLINK("' + taskUrl + '";"#1722")');
+    if (rejectTicketWrite) throw new Error("Sheets unavailable");
+    assert.equal(roster[4][2], "");
+    roster[4][2] = "#1722";
+    ticketWrites += 1;
   } } } },
   UrlFetchApp: { fetch: (path, options) => {
+    if (path.startsWith(sourceUrl)) {
+      assert.equal(path, options.method === "post" ? sourceUrl : sourceUrl + "?date=2026-12-07&hour=19%3A00");
+      assert.equal(options.headers.Authorization, "Bearer mock-source-token");
+      assert.equal(options.followRedirects, false);
+      return {getResponseCode: () => sourceResponse, getContentText: () => JSON.stringify(sourceReport)};
+    }
     let response;
     if (options.method === "post" && path.endsWith("/api/v3/work_packages")) {
       taskWrites += 1;
@@ -89,6 +118,22 @@ const ctx = vm.createContext({
 });
 vm.runInContext(fs.readFileSync(__dirname + "/Code.gs", "utf8"), ctx);
 vm.runInContext(fs.readFileSync(__dirname + "/DutyWorkflow.gs", "utf8"), ctx);
+vm.runInContext(fs.readFileSync(__dirname + "/SlaSource.gs", "utf8"), ctx);
+const requestedSla = {date, hour: "19:00"};
+assert.throws(() => ctx.fetchSlaReport(requestedSla), /chưa được kết nối/);
+Object.assign(sourceProperties, {SLA_SOURCE_URL: sourceUrl, SLA_SOURCE_TOKEN: "mock-source-token"});
+assert.equal(ctx.fetchSlaReport(requestedSla).report, report);
+assert.throws(() => ctx.requestCurrentSla({date}), /không khớp thời điểm vừa gọi/);
+now = "2026-12-07T19:00:10";
+assert.equal(ctx.requestCurrentSla({date}).report, report);
+now = "2026-12-07T19:15:00";
+sourceReport.group = "Another group";
+assert.throws(() => ctx.fetchSlaReport(requestedSla), /không khớp nhóm/);
+sourceReport.group = "VH_PQ";
+sourceReport.report = report.replace("19:00", "19:01");
+assert.throws(() => ctx.fetchSlaReport(requestedSla), /không khớp giờ/);
+sourceResponse = 404;
+assert.throws(() => ctx.fetchSlaReport(requestedSla), /Chưa có báo cáo SLA/);
 const payload = {date, report};
 const demo = ctx.previewDemo(date);
 assert.equal(demo.taskId, 1722);
@@ -113,18 +158,50 @@ assert.throws(() => ctx.previewActivity(payload), /không khớp/);
 console.log("Web app: định tuyến theo ca, tính SLA, yêu cầu duyệt, xác minh đăng và chặn trùng đều đạt.");
 
 const newTask = {date, start: "18:00", test: true};
+const previewedTicket = ctx.previewDutyTicket(newTask);
+assert.equal(previewedTicket.operator, "Duc Tran");
+assert.equal(previewedTicket.cell, "C5");
+assert.equal(previewedTicket.existing, "#1722");
+assert.equal(previewedTicket.occupied, true);
+assert.throws(() => ctx.previewDutyTicket({...newTask, date: "2026-12-08"}), /ca trực duy nhất/);
+assert.equal(taskWrites, 0);
+assert.equal(ticketWrites, 0);
+
 roster[4][2] = "";
+assert.equal(ctx.previewDutyTicket(newTask).occupied, false);
 task.lockVersion = 1;
-const created = ctx.createDutyTask(newTask);
-assert.equal(created.taskId, 1722);
-assert.equal(created.created, true);
-assert.match(created.ticketFormula, /#1722/);
+now = "2026-12-07T17:55:00";
+ctx.runScheduledDutyTicket();
+assert.equal(taskWrites, 0);
+now = "2026-12-07T19:15:00";
+rejectTicketWrite = true;
+assert.throws(() => ctx.runScheduledDutyTicket(), /Task #1722 đã có/);
 assert.equal(taskWrites, 1);
-assert.equal(ctx.createDutyTask(newTask).created, false);
+assert.equal(ticketWrites, 0);
+rejectTicketWrite = false;
+const recovered = ctx.createDutyTask(newTask);
+assert.equal(recovered.taskId, 1722);
+assert.equal(recovered.created, false);
+assert.equal(recovered.ticketWritten, true);
+assert.equal(roster[4][2], "#1722");
+assert.equal(ctx.createDutyTask(newTask).ticketWritten, false);
+now = "2026-12-08T00:15:00";
+ctx.runScheduledDutyTicket();
+assert.equal(ticketWrites, 1);
+now = "2026-12-07T19:15:00";
+roster[4][2] = "Đang xử lý";
+assert.throws(() => ctx.createDutyTask(newTask), /chưa có ID task hợp lệ/);
+assert.equal(roster[4][2], "Đang xử lý");
 assert.equal(taskWrites, 1);
+assert.equal(ticketWrites, 1);
 roster[4][2] = "#1722";
-assert.equal(ctx.createDutyTask(newTask).hasTicket, true);
-assert.equal(taskWrites, 1);
+assert.doesNotMatch(task.subject, /\[TEST\]/);
+task.subject = task.subject.replace("[OPERATION]", "[OPERATION] [TEST]");
+const openingDemo = ctx.previewOpeningDemo(newTask);
+assert.equal(openingDemo.demo, true);
+assert.equal(openingDemo.approval, undefined);
+assert.equal(openingDemo.markdown.split("\n").filter(line => line.startsWith("### ")).length, 4);
+assert.equal(descriptionWrites, 0);
 
 const openingInput = {...newTask, report: report.replace("19:00", "18:00")};
 const opening = ctx.previewOpening(openingInput);
