@@ -40,26 +40,11 @@ function taskLink_(id) {
   return ORIGIN_ + "/projects/van-hanh/work_packages/" + id + "/activity";
 }
 
-function priorDuty_(project, shift) {
-  const endTime = clock_(shift.startMs);
-  // The night's 00:30 handover comes from a task whose shift starts the previous day.
-  const startDay = endTime === "00:30" ? shift.startMs - DAY_MS_ : shift.startMs;
-  const candidates = dutyTasks_(project, dayLabel_(startDay)).filter(task => {
-    const match = /(\d{2}\/\d{2})\s+(\d{2}:\d{2})\s*[–-]\s*(\d{2}:\d{2})/.exec(task.subject || "");
-    return match && Number.isInteger(task.id) && !task.subject.includes("[TEST]") &&
-      match[1] === dayLabel_(startDay) && match[3] === endTime && match[2] !== match[3];
-  });
-  return candidates.length === 1 ? candidates[0] : null;
-}
-
-function starterDescription_(shift, handover) {
+function starterDescription_(shift) {
   const start = clock_(shift.startMs) + " " + dayLabel_(shift.startMs);
-  const fromPrevious = handover
-    ? " ([#" + handover.id + "](" + taskLink_(handover.id) + ") — " + handover.subject + ")"
-    : "";
   return [
-    "### 1. Bàn giao từ ca trước" + fromPrevious,
-    handover ? "- Đối chiếu Activity bàn giao khi nhận ca." : "- Chờ xác nhận task bàn giao.",
+    "### 1. Bàn giao từ ca trước",
+    "- Chờ xác nhận task bàn giao.",
     "",
     "### 2. SLA thời điểm start ca (`" + start + "`)",
     "- Chờ báo cáo SLA tại mốc vào ca.",
@@ -144,7 +129,7 @@ function runScheduledDutyTicket() {
   const stamp = Date.parse(now + "Z");
   const active = rosterSlot_(roster_(), stamp, OPERATOR_, true);
   if (!active || active.ticket) return;
-  createDutyTask({
+  return createDutyTask({
     date: new Date(active.startMs).toISOString().slice(0, 10),
     start: clock_(active.startMs)
   });
@@ -184,7 +169,7 @@ function createDutyTask(payload) {
     const subject = "[OPERATION] " + (payload.test === true ? "[TEST] " : "") + "Trực " +
       shift.label.toLowerCase() + " " + dayLabel_(shift.startMs) + " " +
       clock_(shift.startMs) + " - " + clock_(shift.endMs) + " - " + OPERATOR_;
-    const description = starterDescription_(shift, priorDuty_(project, shift));
+    const description = starterDescription_(shift);
     let result;
     try {
       result = request_("/api/v3/work_packages", { subject, description: { format: "markdown", raw: description },
@@ -265,13 +250,21 @@ function openingDraft_(payload) {
     throw new Error("Chỉ kiểm thử trước ca trên task [TEST] của ngày hiện tại.");
   }
   const saved = task.description?.raw || "";
-  const base = saved.trim() ? saved : starterDescription_(shift, priorDuty_(dutyProject_(), shift));
+  const base = saved.trim() ? saved : starterDescription_(shift);
   const matches = [...base.matchAll(/^### ([1-4])\. /gm)];
   if (matches.map(item => item[1]).join("") !== "1234") {
     throw new Error("Mô tả task chưa theo mẫu bốn mục. Hãy chuẩn hóa mô tả trước khi cập nhật tự động.");
   }
   const blocks = matches.map((item, i) => base.slice(item.index, matches[i+1]?.index ?? base.length).trimEnd());
   const sections = openingSections_(payload, shift, preShiftTest, nowStamp);
+  if (/^### 1\. Bàn giao từ ca trước[^\n]*\n- (?:Chờ xác nhận task bàn giao\.|Đối chiếu Activity bàn giao khi nhận ca\.)$/.test(blocks[0])) {
+    try {
+      const handover = readPreviousHandover_(shift);
+      if (handover.markdown) blocks[0] = handover.markdown;
+    } catch (_) {
+      // Keep the placeholder when the optional source is temporarily unavailable.
+    }
+  }
   if (blocks[1].includes("- Chờ báo cáo SLA tại mốc vào ca.")) blocks[1] = sections.sla;
   else if (blocks[1] !== sections.sla) {
     throw new Error("Mục SLA đã có số liệu. Hãy giữ báo cáo hiện tại hoặc cập nhật trực tiếp trên task.");
@@ -311,7 +304,7 @@ function previewOpeningDemo(payload) {
     "NHÓM LỖI · 1 GD thất bại (NCC 1)"
   ].join("\n");
   const sections = openingSections_({ date: payload.date, report }, shift);
-  const blocks = starterDescription_(shift, null).split("\n\n");
+  const blocks = starterDescription_(shift).split("\n\n");
   blocks[0] = "### 1. Bàn giao từ ca trước\n- Chờ bàn giao thật khi vào ca.";
   blocks[1] = sections.sla;
   return { kind: "opening", demo: true, taskId: task.id, taskUrl: taskLink_(task.id),
@@ -320,13 +313,17 @@ function previewOpeningDemo(payload) {
 }
 
 function publishOpening(payload, approval) {
+  return publishDutyDescription_(payload, approval, openingDraft_);
+}
+
+function publishDutyDescription_(payload, approval, buildDraft) {
   if (!/^[0-9a-f-]{36}$/i.test(approval || "")) throw new Error("Hãy tạo và duyệt bản nháp đầu ca trước.");
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
     const cache = CacheService.getUserCache();
     const approved = cache.get(approval);
-    const draft = openingDraft_(payload);
+    const draft = buildDraft(payload);
     if (!approved || draftDigest_(draft) !== approved || !Number.isInteger(draft.lockVersion)) {
       throw new Error("Bản nháp đã hết hạn hoặc task đã thay đổi. Hãy tạo lại bản nháp.");
     }

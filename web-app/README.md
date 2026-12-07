@@ -20,7 +20,7 @@ Nút **Gọi bot lấy SLA hiện tại** gọi `POST` cùng endpoint. Bridge ch
 
 ## Triển khai riêng tư trên Google Apps Script
 
-1. Tạo project Apps Script **độc lập**, dùng tài khoản có quyền chỉnh sửa lịch trực. Thêm `Code.gs`, `DutyWorkflow.gs`, `SlaSource.gs` và tệp HTML tên `Index` từ thư mục này.
+1. Tạo project Apps Script **độc lập**, dùng tài khoản có quyền chỉnh sửa lịch trực. Thêm `Code.gs`, `DutyWorkflow.gs`, `DutyOverview.gs`, `Handover.gs`, `SlaSource.gs` và tệp HTML tên `Index` từ thư mục này.
 2. Trong Project Settings, bật hiển thị manifest và sao chép nội dung `appsscript.json`. Thêm Script Property `OPENPROJECT_API_TOKEN` bằng token của Duc Tran. Không đưa giá trị token vào mã nguồn. Tab mặc định là `T12-2026`. Có thể đặt Script Property `ROSTER_TAB` khi sang tab lịch khác có cùng bố cục.
 3. Chọn **Deploy → New deployment → Web app**. Chọn **Execute as Me** và **Who has access: Only myself**. Xác nhận quyền đọc và ghi bảng tính và gọi OpenProject, sau đó mở URL `/exec` trên điện thoại với cùng tài khoản.
 4. Trong **Kích hoạt**, thêm một kích hoạt cho `runScheduledDutyTicket` với nguồn sự kiện theo thời gian, bộ hẹn giờ theo phút và chu kỳ 5 phút. Chỉ tạo một kích hoạt.

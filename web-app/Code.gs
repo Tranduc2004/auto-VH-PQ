@@ -173,7 +173,7 @@ function minutes_(clock) {
   return Number(match[1]) * 60 + Number(match[2]);
 }
 
-function rosterSlot_(rows, stamp, operator, allowNoShift = false) {
+function rosterSlots_(rows, from, until, operator) {
   const title = /\bTHÁNG\s+(\d{1,2})\/(\d{4})/.exec(rows[0]?.[0] || "");
   if (!title) throw new Error("Không nhận ra tiêu đề tháng trên lịch trực.");
   const month = Number(title[1]);
@@ -194,14 +194,15 @@ function rosterSlot_(rows, stamp, operator, allowNoShift = false) {
     if (row[1] !== "Người trực") continue;
     for (const [dayIndex, day] of dates.entries()) {
       const column = dayIndex + 2;
-      if (row[column]?.trim() !== operator) continue;
+      const assignee = row[column]?.trim();
+      if (!assignee || (operator && assignee !== operator)) continue;
       const hours = /(\d{2}:\d{2})\s*[–-]\s*(\d{2}:\d{2})/.exec(row[0]);
       if (!hours) throw new Error("Không đọc được giờ ca trong lịch.");
       const begin = minutes_(hours[1]);
       const end = minutes_(hours[2]);
       const startMs = day + begin * 60000;
       const endMs = day + end * 60000 + (end < begin ? DAY_MS_ : 0);
-      if (!(startMs <= stamp && stamp < endMs)) continue;
+      if (startMs >= until || endMs <= from) continue;
       if (rows[index + 2]?.[1] !== "Ticket") throw new Error("Không tìm thấy dòng Ticket của ca.");
       shifts.push({
         startMs, endMs, label: row[0].split("\n")[0],
@@ -210,17 +211,27 @@ function rosterSlot_(rows, stamp, operator, allowNoShift = false) {
       });
     }
   }
+  return shifts.sort((a, b) => a.startMs - b.startMs);
+}
+
+function rosterSlot_(rows, stamp, operator, allowNoShift = false) {
+  const shifts = rosterSlots_(rows, stamp, stamp + 1, operator);
   if (allowNoShift && shifts.length === 0) return null;
   if (shifts.length !== 1) throw new Error("Không tìm thấy một ca trực duy nhất của Duc Tran cho mốc này.");
   return shifts[0];
 }
 
+function rosterTicketId_(ticket) {
+  const id = /^(?:#)?([1-9]\d*)$/.exec(ticket) ||
+    /^https:\/\/tasks\.phuongquan\.vn\/projects\/van-hanh\/work_packages\/([1-9]\d*)\/activity$/.exec(ticket);
+  return id ? Number(id[1]) : null;
+}
+
 function rosterShift_(rows, stamp, operator) {
   const shift = rosterSlot_(rows, stamp, operator);
-  const id = /^(?:#)?([1-9]\d*)$/.exec(shift.ticket) ||
-    /^https:\/\/tasks\.phuongquan\.vn\/projects\/van-hanh\/work_packages\/([1-9]\d*)\/activity$/.exec(shift.ticket);
-  if (!id) throw new Error("Ô " + shift.cell + " chưa có ID task hợp lệ.");
-  return { ...shift, taskId: Number(id[1]) };
+  const taskId = rosterTicketId_(shift.ticket);
+  if (!taskId) throw new Error("Ô " + shift.cell + " chưa có ID task hợp lệ.");
+  return { ...shift, taskId };
 }
 
 function match_(pattern, text, label) {
@@ -283,7 +294,12 @@ function baseline_(data, shift, task, items) {
     const match = activityHeader.exec(raw);
     if (!match || match[2] !== data.dateLabel || (match[3] || item.createdAt?.slice(0, 4)) !== year) continue;
     const stamp = day + minutes_(match[1]) * 60000;
-    if (stamp === data.stamp) throw new Error("Task đã có Activity tại mốc " + data.hour + ".");
+    if (stamp === data.stamp) {
+      const duplicate = new Error("Task đã có Activity tại mốc " + data.hour + ".");
+      duplicate.activityId = item.id;
+      duplicate.taskUrl = taskLink_(task.id);
+      throw duplicate;
+    }
     if (shift.startMs <= stamp && stamp < data.stamp) previous.push({ stamp, hour: match[1], raw });
   }
   if (previous.length) {

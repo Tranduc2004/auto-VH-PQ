@@ -37,20 +37,43 @@ function requestCurrentSla(payload) {
   return validateSlaSource_(source);
 }
 
-function requestSlaSource_(query, { method = "get", missing }) {
+function slaSourceConfig_() {
   const properties = PropertiesService.getScriptProperties();
   const url = properties.getProperty("SLA_SOURCE_URL");
   const token = properties.getProperty("SLA_SOURCE_TOKEN");
-  if (!url || !token || !/^https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[^?#\s]*)?$/i.test(url)) {
-    throw new Error("Web chưa được kết nối với nguồn SLA Telegram.");
+  return url && token && /^https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[^?#\s]*)?$/i.test(url) ?
+    { url, token } : null;
+}
+
+function fetchSlaSource_(url, token, method) {
+  return UrlFetchApp.fetch(url, {
+    method, headers: { Accept: "application/json", Authorization: "Bearer " + token },
+    followRedirects: false, muteHttpExceptions: true
+  });
+}
+
+function getSlaConnection() {
+  const config = slaSourceConfig_();
+  if (!config) return "unconfigured";
+  if (!/\/sla\/?$/.test(config.url)) return "unknown";
+  try {
+    const healthUrl = config.url.replace(/\/sla\/?$/, "/health");
+    const response = fetchSlaSource_(healthUrl, config.token, "get");
+    const status = response.getResponseCode();
+    if (status === 401 || status === 403) return "unauthorized";
+    return status === 200 && JSON.parse(response.getContentText()).ready === true ? "online" : "offline";
+  } catch (_) {
+    return "offline";
   }
+}
+
+function requestSlaSource_(query, { method = "get", missing }) {
+  const config = slaSourceConfig_();
+  if (!config) throw new Error("Web chưa được kết nối với nguồn SLA Telegram.");
 
   let response;
   try {
-    response = UrlFetchApp.fetch(url + query, {
-      method, headers: { Accept: "application/json", Authorization: "Bearer " + token },
-      followRedirects: false, muteHttpExceptions: true
-    });
+    response = fetchSlaSource_(config.url + query, config.token, method);
   } catch (_) {
     throw new Error("Không kết nối được nguồn SLA Telegram.");
   }

@@ -41,7 +41,8 @@ let now = "2026-12-07T19:15:00";
 const taskUrl = "https://tasks.phuongquan.vn/projects/van-hanh/work_packages/1722/activity";
 let descriptionWrites = 0;
 let foundTasks = [];
-const sourceUrl = "https://sla.example.test/report";
+const sourceUrl = "https://sla.example.test/sla";
+let healthResponse = 200;
 const sourceProperties = { OPENPROJECT_API_TOKEN: "test-token" };
 const sourceReport = { group: "VH_PQ", sender: "anipm_bot", date, hour: "19:00", messageId: 42, report };
 let sourceResponse = 200;
@@ -77,6 +78,10 @@ const ctx = vm.createContext({
     ticketWrites += 1;
   } } } },
   UrlFetchApp: { fetch: (path, options) => {
+    if (path === "https://sla.example.test/health") {
+      assert.equal(options.headers.Authorization, "Bearer mock-source-token");
+      return {getResponseCode: () => healthResponse, getContentText: () => '{"ready":true}'};
+    }
     if (path.startsWith(sourceUrl)) {
       assert.equal(path, options.method === "post" ? sourceUrl : sourceUrl + "?date=2026-12-07&hour=19%3A00");
       assert.equal(options.headers.Authorization, "Bearer mock-source-token");
@@ -110,6 +115,14 @@ const ctx = vm.createContext({
     } else if (path.includes("/projects/10/work_packages?")) {
       response = {_embedded: {elements: foundTasks}};
     }
+    else if (path.endsWith("/work_packages/1719")) response = {
+      id: 1719, subject: "Ca hành chính 07/12 07:00 – 18:00",
+      _links: { project: { title: "Vận Hành" } }
+    };
+    else if (path.includes("/work_packages/1719/activities?")) response = {_embedded: {elements: [
+      {id: 92, createdAt: "2026-12-07T11:00:00Z", comment: {raw:
+        "#### 3. Các đầu việc đang đảm nhận & Bàn giao ca tối\n- Theo dõi #90"}}
+    ]}};
     else if (path.includes("/activities?")) response = {_embedded: {elements: items}, total: items.length};
     else if (path.endsWith("/work_packages/1722")) response = task;
     else throw new Error("Unexpected network call " + path);
@@ -119,10 +132,19 @@ const ctx = vm.createContext({
 vm.runInContext(fs.readFileSync(__dirname + "/Code.gs", "utf8"), ctx);
 vm.runInContext(fs.readFileSync(__dirname + "/DutyWorkflow.gs", "utf8"), ctx);
 vm.runInContext(fs.readFileSync(__dirname + "/SlaSource.gs", "utf8"), ctx);
+vm.runInContext(fs.readFileSync(__dirname + "/DutyOverview.gs", "utf8"), ctx);
+vm.runInContext(fs.readFileSync(__dirname + "/Handover.gs", "utf8"), ctx);
+assert.equal(ctx.outgoingHandover_("#### 3. Các đầu việc đang đảm nhận & Bàn giao ca tối\n- Theo dõi #90\n#### 4. Khác\n- Bỏ"), "- Theo dõi #90");
+assert.equal(ctx.outgoingHandover_("### 1. Bàn giao từ ca trước\n- Nội dung cũ"), "");
 const requestedSla = {date, hour: "19:00"};
 assert.throws(() => ctx.fetchSlaReport(requestedSla), /chưa được kết nối/);
 Object.assign(sourceProperties, {SLA_SOURCE_URL: sourceUrl, SLA_SOURCE_TOKEN: "mock-source-token"});
 assert.equal(ctx.fetchSlaReport(requestedSla).report, report);
+assert.equal(ctx.getSlaConnection(), "online");
+healthResponse = 502;
+assert.equal(ctx.getSlaConnection(), "offline");
+healthResponse = 401;
+assert.equal(ctx.getSlaConnection(), "unauthorized");
 assert.throws(() => ctx.requestCurrentSla({date}), /không khớp thời điểm vừa gọi/);
 now = "2026-12-07T19:00:10";
 assert.equal(ctx.requestCurrentSla({date}).report, report);
@@ -134,6 +156,12 @@ sourceReport.report = report.replace("19:00", "19:01");
 assert.throws(() => ctx.fetchSlaReport(requestedSla), /không khớp giờ/);
 sourceResponse = 404;
 assert.throws(() => ctx.fetchSlaReport(requestedSla), /Chưa có báo cáo SLA/);
+const overview = ctx.getDutyOverview(date);
+assert.equal(overview.shifts[0].hours, "18:00–00:30 (08/12)");
+assert.equal(overview.shifts[0].ticket, "#1722");
+assert.equal(ctx.getDutyOverview("2026-12-08").shifts[0].hours, "18:00 (07/12)–00:30");
+assert.match(ctx.previewDutyReport({date, report: report.replace("19:00", "15:52")}).notice, /bắt đầu lúc 18:00/);
+assert.match(ctx.previewDutyReport({date, report: report.replace("19:00", "18:00")}).notice, /Báo cáo đầu ca/);
 const payload = {date, report};
 const demo = ctx.previewDemo(date);
 assert.equal(demo.taskId, 1722);
@@ -141,7 +169,7 @@ assert.equal(demo.demo, true);
 assert.match(demo.markdown, /DỮ LIỆU MÔ PHỎNG/);
 assert.equal(demo.approval, undefined);
 assert.throws(() => ctx.publishActivity(payload, demo.approval), /duyệt bản nháp trước/);
-const result = ctx.previewActivity(payload);
+const result = ctx.previewDutyReport(payload);
 assert.equal(result.taskId, 1722);
 assert.equal(result.baselineHour, "17:51");
 assert.match(result.markdown, /\+683 GD.*\+9.*lỗi/);
@@ -152,6 +180,7 @@ assert.equal(writes, 0);
 assert.equal(ctx.publishActivity(payload, result.approval).activityId, 91);
 assert.equal(writes, 1);
 assert.throws(() => ctx.previewActivity(payload), /đã có Activity/);
+assert.equal(ctx.previewDutyReport(payload).activityUrl, taskUrl + "#comment-91");
 assert.equal(writes, 1);
 task.subject = task.subject.replace("07/12", "03/12");
 assert.throws(() => ctx.previewActivity(payload), /không khớp/);
@@ -215,3 +244,13 @@ assert.match(task.description.raw, /Kế hoạch \/ Đầu việc/);
 assert.equal(ctx.previewOpening(openingInput).unchanged, true);
 assert.equal(writes, 1);
 console.log("Web app: tạo task một lần và duyệt ghi SLA đầu ca vào mô tả đã qua test.");
+
+roster.splice(2, 0, ["Ca hành chính\n(07:00 – 18:00)", "Người trực", "Khang Tran"],
+  ["", "Back-up"], ["", "Ticket", "#1719"]);
+const handover = ctx.previewDutyHandover(newTask);
+assert.match(handover.markdown, /1719\/activity#comment-92/);
+assert.match(handover.markdown, /> - Theo dõi #90/);
+assert.equal(descriptionWrites, 1);
+assert.equal(ctx.publishDutyHandover(newTask, handover.approval).taskId, 1722);
+assert.equal(descriptionWrites, 2);
+assert.match(task.description.raw, /SLA thời điểm start ca/);

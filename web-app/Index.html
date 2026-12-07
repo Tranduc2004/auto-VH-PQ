@@ -31,6 +31,9 @@
     .choice:has(:disabled) { cursor:default; }
     .choice strong { display:block; font-size:.95rem; }
     .choice small { display:block; color:var(--muted); font-size:.8rem; font-weight:450; }
+    .duty-overview { margin-top:14px; padding:10px 14px; border-radius:9px; background:var(--soft); font-size:.9rem; }
+    .duty-overview ul { padding:0; margin:0; list-style:none; }
+    .duty-overview li + li { margin-top:4px; }
     .layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; margin-top:16px; align-items:start; }
     .card { background:var(--surface); border:1px solid var(--line); border-radius:14px; padding:clamp(16px,3vw,24px); min-width:0; }
     .fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
@@ -54,6 +57,10 @@
     .muted { color:var(--muted); font-weight:450; }
     .controls { display:flex; gap:9px; align-items:center; flex-wrap:wrap; margin-top:15px; }
     #sla-hour-field { margin:0; }
+    .connection { display:flex; align-items:center; flex-wrap:wrap; gap:6px 11px; margin-top:8px; }
+    .connection button { min-height:36px; padding:5px 9px; font-size:.83rem; }
+    .connection [data-state="online"] { color:var(--accent); font-weight:680; }
+    .connection [data-state="offline"], .connection [data-state="unauthorized"] { color:var(--danger); }
     #sla-hour { width:auto; margin-left:6px; }
     .status { margin-top:13px; color:var(--muted); overflow-wrap:anywhere; }
     .status:empty { display:none; }
@@ -64,6 +71,7 @@
     a { color:var(--accent); font-weight:680; text-underline-offset:3px; }
     pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:12px 0 0; padding:13px; border:1px solid var(--line);
       border-radius:8px; background:var(--background); color:var(--ink); font:14px/1.6 ui-monospace,monospace; }
+    #draft-notice { white-space:pre-wrap; }
     .result { border-radius:8px; background:var(--soft); margin-top:13px; padding:10px 12px; }
     .options { margin-top:15px; color:var(--muted); font-size:.88rem; }
     summary { cursor:pointer; width:fit-content; }
@@ -93,6 +101,10 @@
             <span><strong>Activity hàng giờ</strong><small>Đăng SLA vào Activity</small></span></label>
         </div>
       </fieldset>
+      <div id="duty-overview" class="duty-overview" aria-live="polite" hidden>
+        <p id="duty-summary"></p>
+        <ul id="duty-list" aria-label="Ca của Duc Tran"></ul>
+      </div>
       <div class="layout">
         <section class="card" aria-labelledby="input-title">
           <h2 id="input-title">Thông tin báo cáo</h2>
@@ -116,6 +128,10 @@
                 <button id="load-sla" class="secondary" type="button" hidden>Lấy SLA theo mốc</button>
                 <button id="request-sla" class="secondary" type="button">Sao chép lệnh gọi bot</button>
               </div>
+              <div class="connection" id="bridge-connection" hidden>
+                <span id="bridge-status" class="hint" role="status"></span>
+                <button id="check-bridge" class="secondary" type="button">Kiểm tra kết nối Mac</button>
+              </div>
               <p class="hint" id="sla-connection">Gửi lệnh <code>pq/sla service</code> trong nhóm Telegram <strong>VH_PQ</strong>, rồi dán phản hồi vào ô SLA bên dưới.</p>
               <label for="report">Nội dung SLA</label>
               <textarea name="report" id="report" rows="9" maxlength="32000" required
@@ -129,6 +145,7 @@
             </div>
             <div class="controls">
               <button id="draft" type="submit">Tạo bản nháp</button>
+              <button id="preview-handover" class="secondary" type="button" hidden>Xem bàn giao ca trước</button>
               <button id="check-ticket" class="secondary" type="button" hidden>Kiểm tra ô Ticket</button>
             </div>
             <p class="status" id="status" role="status" aria-live="polite"></p>
@@ -154,6 +171,7 @@
             </div>
             <p class="result" id="result" role="status" hidden></p>
           </div>
+          <p id="draft-notice" class="result" hidden></p>
           <div id="ticket-preview" class="result" hidden>
             <p id="ticket-preview-summary" role="status"></p>
             <a id="ticket-preview-link" target="_blank" rel="noopener noreferrer"></a>
@@ -185,6 +203,8 @@
     let pending = false;
     let importedReport = null;
     let features = { ticketWrite: false, slaSource: false };
+    let overviewRequest = 0;
+    let bridgeState = "unknown";
 
     const dateParts = new Intl.DateTimeFormat("en-GB", {
       timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit"
@@ -201,7 +221,9 @@
       pending = value;
       previewButton.disabled = value;
       element("check-ticket").disabled = value;
+      element("preview-handover").disabled = value;
       element("load-sla").disabled = value;
+      element("check-bridge").disabled = value || bridgeState === "checking";
       element("request-sla").disabled = value;
       element("sla-hour").disabled = value;
       element("demo").disabled = value;
@@ -220,11 +242,78 @@
       approved = null;
       testApproved = null;
       previewSection.hidden = true;
+      element("draft-notice").hidden = true;
       element("ticket-preview").hidden = true;
       element("empty").hidden = false;
       element("result").hidden = true;
       element("result").textContent = "";
       element("task-created").hidden = true;
+    }
+
+    function loadDutyOverview() {
+      const run = globalThis.google?.script?.run;
+      if (typeof run?.getDutyOverview !== "function") return;
+      const id = ++overviewRequest;
+      const date = element("date").value;
+      const list = element("duty-list");
+      const summary = element("duty-summary");
+      list.replaceChildren();
+      element("duty-overview").hidden = !date;
+      if (!date) return;
+      summary.textContent = "Đang tra ca của Duc Tran…";
+      run.withFailureHandler(() => {
+        if (id === overviewRequest) summary.textContent = "Chưa đọc được lịch trực.";
+      }).withSuccessHandler(({ shifts }) => {
+        if (id !== overviewRequest) return;
+        summary.textContent = shifts.length ? "" : "Lịch không có ca của Duc Tran trong ngày này.";
+        for (const shift of shifts) {
+          const row = document.createElement("li");
+          row.textContent = shift.label + " · " + shift.hours + " · " + shift.cell + " · ";
+          if (shift.taskUrl) {
+            const link = document.createElement("a");
+            link.href = shift.taskUrl;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = shift.ticket;
+            row.append(link);
+          } else {
+            row.append(shift.ticket);
+          }
+          list.append(row);
+        }
+      }).getDutyOverview(date);
+    }
+
+    function renderBridgeControls() {
+      const available = features.slaSource && bridgeState !== "offline" && bridgeState !== "unauthorized";
+      element("load-sla").hidden = !available;
+      element("sla-hour-field").hidden = !available || form.elements.mode.value !== "hourly";
+      element("request-sla").textContent = available ? "Gọi bot lấy SLA hiện tại" : "Sao chép lệnh gọi bot";
+      element("sla-connection").hidden = available;
+      element("bridge-connection").hidden = !features.slaSource;
+      const status = element("bridge-status");
+      status.dataset.state = bridgeState;
+      status.textContent = {
+        unknown: "Chưa xác minh kết nối Mac",
+        checking: "Đang kiểm tra kết nối Mac…",
+        online: "Cầu nối Mac đang kết nối",
+        offline: "Mất kết nối với cầu nối Mac",
+        unauthorized: "Cầu nối Mac không chấp nhận khóa",
+        unconfigured: "Chưa cấu hình cầu nối Mac"
+      }[bridgeState] || "";
+      element("check-bridge").disabled = pending || bridgeState === "checking";
+    }
+
+    function checkBridge() {
+      const run = globalThis.google?.script?.run;
+      if (!features.slaSource || typeof run?.getSlaConnection !== "function" || bridgeState === "checking") return;
+      bridgeState = "checking";
+      renderBridgeControls();
+      const show = state => {
+        bridgeState = state;
+        renderBridgeControls();
+      };
+      run.withFailureHandler(() => show("offline")).withSuccessHandler(show).getSlaConnection();
     }
 
     function setMode() {
@@ -237,12 +326,10 @@
       element("test-field").hidden = !task;
       element("opening-test-field").hidden = !opening;
       element("sla-fields").hidden = task;
-      element("load-sla").hidden = !features.slaSource;
-      element("sla-hour-field").hidden = !features.slaSource || mode !== "hourly";
-      element("request-sla").textContent = features.slaSource ? "Gọi bot lấy SLA hiện tại" : "Sao chép lệnh gọi bot";
-      element("sla-connection").hidden = features.slaSource;
+      renderBridgeControls();
       element("report").required = !task;
       element("stock-fields").hidden = !opening;
+      element("preview-handover").hidden = !opening;
       element("demo-controls").hidden = task;
       element("test-options").open = false;
       element("demo").textContent = opening ? "Xem thử báo cáo đầu ca" : "Xem thử ca tối";
@@ -272,6 +359,7 @@
       element("test-publish-fields").hidden = !testApproved;
       element("test-publish-preview").textContent = draft.testPreview || "";
       element("shift").textContent = draft.shift + " · " + draft.ticketCell;
+      element("hour").hidden = !draft.reportHour;
       element("hour").textContent = "Báo cáo " + draft.reportHour + " " + draft.dateLabel;
       element("baseline").textContent = "So với " + draft.baselineHour;
       element("baseline").hidden = !draft.baselineHour;
@@ -279,7 +367,8 @@
       element("task").href = draft.taskUrl;
       element("markdown").textContent = draft.markdown;
       publishButton.hidden = Boolean(draft.demo || draft.unchanged);
-      publishButton.textContent = draft.kind === "opening" ? "Duyệt và ghi vào mô tả task" : "Duyệt và đăng Activity";
+      publishButton.textContent = draft.kind === "handover" ? "Duyệt ghi bàn giao vào mô tả" :
+        draft.kind === "opening" ? "Duyệt và ghi vào mô tả task" : "Duyệt và đăng Activity";
       element("empty").hidden = true;
       previewSection.hidden = false;
       setBusy(false);
@@ -299,6 +388,7 @@
       message("");
     });
     element("mode-picker").addEventListener("change", setMode);
+    element("date").addEventListener("change", loadDutyOverview);
 
     function renderTask(result) {
       element("task-subject").textContent = result.subject;
@@ -314,6 +404,7 @@
       element("sheet-link").href = result.sheetUrl;
       element("empty").hidden = true;
       element("task-created").hidden = false;
+      loadDutyOverview();
       setBusy(false);
       message("");
       element("preview-title").focus();
@@ -330,17 +421,68 @@
       }
     });
 
-    function applySla(source) {
+    function currentPayload() {
+      return { mode: form.elements.mode.value, date: element("date").value, report: element("report").value,
+        start: element("start").value, stock: element("stock").value, test: element("test-task").checked,
+        preShiftTest: element("opening-test").checked };
+    }
+
+    function showDraftResult(draft, payload) {
+      if (!draft.notice) {
+        renderDraft(draft, payload);
+        return;
+      }
       setBusy(false);
+      message("");
+      element("empty").hidden = true;
+      const notice = element("draft-notice");
+      notice.textContent = draft.notice + (draft.handoverText ? "\n\n" + draft.handoverText + "\n" : "");
+      if (draft.activityUrl) {
+        const link = document.createElement("a");
+        link.href = draft.activityUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = draft.activityId ? "Mở Activity #" + draft.activityId : "Mở task ca trước";
+        notice.append(" ", link);
+      }
+      notice.hidden = false;
+      element("preview-title").focus();
+    }
+
+    function requestDraft(payload) {
+      setBusy(true);
+      message("Đang kiểm tra mốc SLA và dữ liệu OpenProject…");
+      google.script.run.withFailureHandler(failure).withSuccessHandler(draft => showDraftResult(draft, payload))
+        .previewDutyReport(payload);
+    }
+
+    element("preview-handover").addEventListener("click", () => {
+      if (pending || !element("date").reportValidity() || !globalThis.google?.script?.run) return;
+      const payload = currentPayload();
+      clearPreview();
+      setBusy(true);
+      message("Đang đọc bàn giao từ task ca liền trước…");
+      google.script.run.withFailureHandler(failure).withSuccessHandler(draft => showDraftResult(draft, payload))
+        .previewDutyHandover(payload);
+    });
+
+    function applySla(source) {
       importedReport = source.report;
       element("report").value = source.report;
       element("sla-hour").value = source.hour;
-      message("Đã lấy báo cáo @anipm_bot mốc " + source.hour + " ngày " + source.dateLabel + ".");
+      requestDraft(currentPayload());
+    }
+
+    element("check-bridge").addEventListener("click", checkBridge);
+
+    function slaFailure(error) {
+      failure(error);
+      checkBridge();
     }
 
     element("request-sla").addEventListener("click", async () => {
       if (pending) return;
-      if (!features.slaSource) {
+      if (!features.slaSource || bridgeState === "offline" || bridgeState === "unauthorized") {
         try {
           await navigator.clipboard.writeText("pq/sla service");
           message("Đã sao chép pq/sla service. Dán lệnh vào nhóm VH_PQ trên Telegram.");
@@ -357,7 +499,7 @@
       clearPreview();
       setBusy(true);
       message("Đang gửi pq/sla service vào VH_PQ và chờ báo cáo…");
-      google.script.run.withFailureHandler(failure).withSuccessHandler(applySla)
+      google.script.run.withFailureHandler(slaFailure).withSuccessHandler(applySla)
         .requestCurrentSla({ date: element("date").value });
     });
 
@@ -376,7 +518,7 @@
       clearPreview();
       setBusy(true);
       message("Đang lấy báo cáo SLA theo dịch vụ…");
-      google.script.run.withFailureHandler(failure).withSuccessHandler(applySla)
+      google.script.run.withFailureHandler(slaFailure).withSuccessHandler(applySla)
         .fetchSlaReport({ date: element("date").value, hour });
     });
 
@@ -413,20 +555,13 @@
         message("Trang này là bản xem trước giao diện. Hãy mở URL Apps Script đã triển khai để đọc Sheets và tạo bản nháp.", true);
         return;
       }
-      const mode = form.elements.mode.value;
-      const payload = { date: element("date").value, report: element("report").value,
-        start: element("start").value, stock: element("stock").value, test: element("test-task").checked,
-        preShiftTest: element("opening-test").checked };
-      setBusy(true);
-      if (mode === "task") {
+      const payload = currentPayload();
+      if (payload.mode === "task") {
+        setBusy(true);
         message("Đang tra lịch, kiểm tra task và ô Ticket…");
         google.script.run.withFailureHandler(failure).withSuccessHandler(renderTask).createDutyTask(payload);
       } else {
-        message("Đang kiểm tra báo cáo, lịch trực và dữ liệu OpenProject…");
-        const request = google.script.run.withFailureHandler(failure)
-          .withSuccessHandler(draft => renderDraft(draft, payload));
-        if (mode === "opening") request.previewOpening(payload);
-        else request.previewActivity(payload);
+        requestDraft(payload);
       }
     });
 
@@ -455,7 +590,8 @@
         setBusy(false);
         message("");
         const notification = element("result");
-        notification.textContent = chosen.kind === "opening"
+        notification.textContent = chosen.kind === "handover" ? "Đã ghi và xác minh bàn giao trong mô tả task. " :
+          chosen.kind === "opening"
           ? "Đã ghi và xác minh mô tả đầu ca. "
           : "Đã đăng và xác minh Activity #" + result.activityId + ". ";
         const link = document.createElement("a");
@@ -466,7 +602,8 @@
         notification.append(link);
         notification.hidden = false;
       });
-      if (chosen.kind === "opening") request.publishOpening(chosen.payload, chosen.id);
+      if (chosen.kind === "handover") request.publishDutyHandover(chosen.payload, chosen.id);
+      else if (chosen.kind === "opening") request.publishOpening(chosen.payload, chosen.id);
       else request.publishActivity(chosen.payload, chosen.id);
     });
 
@@ -484,10 +621,12 @@
       }).publishTestActivity(chosen.date, chosen.id);
     });
     setMode();
+    loadDutyOverview();
     if (typeof globalThis.google?.script?.run?.getWebFeatures === "function") {
       google.script.run.withFailureHandler(() => {}).withSuccessHandler(available => {
         features = available;
         if (!pending) setMode();
+        checkBridge();
       }).getWebFeatures();
     }
   </script>
