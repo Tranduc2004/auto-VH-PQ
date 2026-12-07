@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base target="_top">
+  <style>
+    :root { color-scheme: light; --paper:#f3f6f5; --surface:#fff; --ink:#162722; --muted:#52655d;
+      --line:#d4dfd9; --teal:#0c604d; --dark:#123e34; --soft:#e6f1ec; --danger:#a22624; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.5 system-ui,-apple-system,sans-serif; }
+    header { background:var(--dark); color:#fff; }
+    .bar { max-width:1130px; margin:auto; padding:15px clamp(18px,4vw,36px); display:flex; align-items:center; gap:12px; font-weight:700; }
+    .mark { display:grid; place-items:center; width:32px; height:32px; background:#e1f0e8; color:var(--dark); border-radius:8px; }
+    main { max-width:1130px; margin:auto; padding:clamp(28px,6vw,58px) clamp(16px,4vw,36px) 56px; }
+    h1,h2,p { margin:0; }
+    h1 { font-size:clamp(34px,6vw,54px); letter-spacing:-.045em; line-height:1.06; }
+    h2 { font-size:20px; letter-spacing:-.025em; }
+    .lead { color:var(--muted); max-width:55ch; margin-top:12px; }
+    .layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:20px; margin-top:28px; align-items:start; }
+    .card { background:var(--surface); border:1px solid var(--line); border-radius:16px; padding:clamp(17px,3vw,25px); min-width:0; }
+    label { display:block; margin:18px 0 6px; font-size:.94rem; font-weight:660; }
+    input,textarea,select { width:100%; border:1px solid #a9bcb1; border-radius:8px; background:#fcfdfc; color:var(--ink); font:inherit; }
+    input,select { max-width:270px; min-height:44px; padding:8px 10px; }
+    input[type="checkbox"] { width:20px; min-height:auto; margin:0 7px 0 0; }
+    textarea { display:block; min-height:245px; resize:vertical; padding:12px; font-size:.94rem; }
+    button { appearance:none; border:1px solid transparent; background:var(--teal); color:white; min-height:44px;
+      padding:9px 17px; border-radius:8px; font:inherit; font-weight:680; cursor:pointer; }
+    button:hover:not(:disabled) { background:#084737; }
+    button.secondary { background:var(--surface); border-color:var(--line); color:var(--teal); }
+    button.secondary:hover:not(:disabled) { background:var(--soft); }
+    button:disabled { cursor:default; opacity:.53; }
+    :is(button,input,textarea,select,a):focus-visible { outline:3px solid #377e69; outline-offset:3px; }
+    .hint { margin:7px 0 0; color:var(--muted); font-size:.88rem; }
+    .controls { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:17px; }
+    .status { margin-top:12px; color:var(--muted); overflow-wrap:anywhere; }
+    .status[data-error="true"] { color:var(--danger); font-weight:650; }
+    .empty { margin-top:15px; padding:20px; min-height:185px; display:grid; place-content:center; text-align:center;
+      border:1px dashed #b8c8bf; border-radius:10px; color:var(--muted); }
+    .summary { display:flex; flex-wrap:wrap; gap:5px 14px; margin-top:14px; font-size:.91rem; }
+    .summary span { border-radius:6px; background:var(--soft); padding:4px 8px; }
+    a { color:var(--teal); font-weight:680; text-underline-offset:3px; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:15px 0 0; padding:14px; border:1px solid var(--line);
+      border-radius:8px; background:#f8faf9; color:var(--ink); font:14px/1.65 ui-monospace,monospace; }
+    .result { border-radius:9px; background:var(--soft); margin-top:15px; padding:10px 13px; }
+    #ticket-formula { min-height:64px; margin-top:10px; }
+    #stock { min-height:95px; }
+    [hidden] { display:none!important; }
+    @media (max-width:760px) {
+      .layout { grid-template-columns:1fr; gap:14px; margin-top:22px; }
+      textarea { min-height:175px; } .empty { min-height:110px; }
+    }
+  </style>
+</head>
+<body>
+  <header><div class="bar"><span class="mark" aria-hidden="true">✓</span> Trợ lý trực ca</div></header>
+  <main>
+    <h1>Trợ lý trực ca</h1>
+    <p class="lead">Tạo task trực, soạn báo cáo đầu ca và duyệt Activity từ báo cáo SLA trên Telegram.</p>
+    <div class="layout">
+      <form id="form" class="card" aria-labelledby="input-title">
+        <h2 id="input-title">Thông tin ca</h2>
+        <label for="mode">Bạn muốn làm gì?</label>
+        <select id="mode" name="mode">
+          <option value="hourly">Soạn Activity hàng giờ</option>
+          <option value="opening">Soạn báo cáo đầu ca</option>
+          <option value="task">Tạo task trực</option>
+        </select>
+        <label for="date"><span id="date-label">Ngày báo cáo</span> <span class="hint">(giờ Việt Nam)</span></label>
+        <input id="date" name="date" type="date" required>
+        <div id="shift-fields" hidden>
+          <label for="start">Giờ bắt đầu ca</label>
+          <select id="start">
+            <option value="18:00">18:00 · Ca tối</option>
+            <option value="00:30">00:30 · Ca đêm</option>
+            <option value="07:00">07:00 · Ca hành chính</option>
+          </select>
+          <label id="test-field" hidden><input type="checkbox" id="test-task">Đánh dấu task [TEST]</label>
+        </div>
+        <div id="sla-fields">
+          <label for="report">Nội dung SLA</label>
+          <textarea name="report" id="report" rows="9" maxlength="32000" required
+            aria-describedby="report-hint" spellcheck="false"
+            placeholder="SLA PQ (SMM) theo giờ · theo dịch vụ · …"></textarea>
+          <p class="hint" id="report-hint">Dán toàn bộ báo cáo SLA theo dịch vụ của @anipm_bot, gồm cả tiêu đề và các dòng tổng hợp.</p>
+        </div>
+        <div id="stock-fields" hidden>
+          <label for="stock">Báo cáo kho SIM Inbound <span class="hint">(nếu có)</span></label>
+          <textarea id="stock" rows="3" maxlength="32000" spellcheck="false"></textarea>
+        </div>
+        <div class="controls">
+          <button id="draft" type="submit">Tạo bản nháp</button>
+          <button id="demo" type="button" class="secondary">Xem thử ca tối</button>
+        </div>
+        <p class="status" id="status" role="status" aria-live="polite"></p>
+        <p class="hint" id="hourly-note">Lịch trên Mac tự đọc Telegram và đăng các mốc trong ca khi đủ dữ liệu. Khi Mac tắt, bạn có thể dán báo cáo vào web để duyệt đăng.</p>
+      </form>
+      <section class="card" aria-labelledby="preview-title" id="preview">
+        <h2 id="preview-title" tabindex="-1">Bản nháp OpenProject</h2>
+        <div id="empty" class="empty">Bản nháp sẽ hiển thị ở đây để bạn kiểm tra trước khi đăng.</div>
+        <div id="draft-content" hidden>
+          <div class="summary"><span id="shift"></span><span id="hour"></span><span id="baseline"></span></div>
+          <p class="hint"><a target="_blank" rel="noopener noreferrer" id="task"></a></p>
+          <pre id="markdown"></pre>
+          <div class="controls"><button id="publish" type="button">Duyệt và đăng Activity</button></div>
+          <p class="result" id="result" role="status" hidden></p>
+        </div>
+        <div id="task-created" hidden>
+          <p id="task-subject" class="status"></p>
+          <p><a id="created-link" target="_blank" rel="noopener noreferrer"></a></p>
+          <div id="ticket-registration" class="result" hidden>
+            <p id="ticket-instructions"></p>
+            <textarea id="ticket-formula" readonly aria-label="Công thức Ticket"></textarea>
+            <div class="controls">
+              <button type="button" class="secondary" id="copy-ticket">Sao chép công thức</button>
+              <a id="sheet-link" target="_blank" rel="noopener noreferrer">Mở ô Ticket</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const element = id => document.getElementById(id);
+    const form = element("form");
+    const statusBox = element("status");
+    const previewSection = element("draft-content");
+    const previewButton = element("draft");
+    const publishButton = element("publish");
+    let approved = null;
+    let pending = false;
+
+    const dateParts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit"
+    }).formatToParts();
+    const part = type => dateParts.find(entry => entry.type === type).value;
+    element("date").value = [part("year"), part("month"), part("day")].join("-");
+
+    function message(text, error = false) {
+      statusBox.textContent = text;
+      statusBox.dataset.error = String(error);
+    }
+
+    function setBusy(value) {
+      pending = value;
+      previewButton.disabled = value;
+      element("demo").disabled = value;
+      publishButton.disabled = value || !approved;
+      element("date").disabled = value;
+      element("report").readOnly = value;
+      element("stock").readOnly = value;
+      element("mode").disabled = value;
+      element("start").disabled = value;
+      element("test-task").disabled = value;
+    }
+
+    function clearPreview() {
+      approved = null;
+      previewSection.hidden = true;
+      element("empty").hidden = false;
+      element("result").hidden = true;
+      element("result").textContent = "";
+      element("task-created").hidden = true;
+    }
+
+    function setMode() {
+      const mode = element("mode").value;
+      const task = mode === "task";
+      const opening = mode === "opening";
+      element("date-label").textContent = mode === "hourly" ? "Ngày báo cáo" : "Ngày vào ca";
+      element("shift-fields").hidden = mode === "hourly";
+      element("test-field").hidden = !task;
+      element("sla-fields").hidden = task;
+      element("report").required = !task;
+      element("stock-fields").hidden = !opening;
+      element("demo").hidden = mode !== "hourly";
+      element("hourly-note").hidden = mode !== "hourly";
+      element("preview-title").textContent = task ? "Task OpenProject" : "Bản nháp OpenProject";
+      element("empty").textContent = task ? "Task đã tạo hoặc task khớp ca sẽ hiện ở đây." :
+        "Bản nháp sẽ hiển thị ở đây để bạn kiểm tra trước khi đăng.";
+      previewButton.textContent = task ? "Tạo task trên OpenProject" : "Tạo bản nháp";
+      clearPreview();
+      message("");
+    }
+
+    function failure(error) {
+      approved = null;
+      setBusy(false);
+      message(error?.message || "Có lỗi khi xử lý báo cáo.", true);
+      statusBox.scrollIntoView({ block: "nearest" });
+    }
+
+    function renderDraft(draft, payload) {
+      approved = draft.approval ? { payload, id: draft.approval, kind: draft.kind } : null;
+      element("shift").textContent = draft.shift + " · " + draft.ticketCell;
+      element("hour").textContent = "Báo cáo " + draft.reportHour + " " + draft.dateLabel;
+      element("baseline").textContent = "So với " + draft.baselineHour;
+      element("baseline").hidden = !draft.baselineHour;
+      element("task").textContent = "Mở task #" + draft.taskId;
+      element("task").href = draft.taskUrl;
+      element("markdown").textContent = draft.markdown;
+      publishButton.hidden = Boolean(draft.demo || draft.unchanged);
+      publishButton.textContent = draft.kind === "opening" ? "Duyệt và ghi vào mô tả task" : "Duyệt và đăng Activity";
+      element("empty").hidden = true;
+      previewSection.hidden = false;
+      setBusy(false);
+      message(draft.demo ? "Bản mô phỏng chỉ để xem. Số liệu này không được đăng." :
+        draft.unchanged ? "Mô tả hiện tại đã có đúng nội dung này." :
+          "Đã tạo bản nháp. Kiểm tra số liệu và task trước khi ghi.");
+      element("preview-title").focus();
+    }
+
+    form.addEventListener("input", () => {
+      if (pending) return;
+      clearPreview();
+      message("");
+    });
+    element("mode").addEventListener("change", setMode);
+
+    function renderTask(result) {
+      element("task-subject").textContent = result.subject;
+      element("created-link").textContent = "Mở task #" + result.taskId;
+      element("created-link").href = result.taskUrl;
+      element("ticket-registration").hidden = result.hasTicket;
+      element("ticket-instructions").textContent =
+        "Điền công thức liên kết vào ô " + result.ticketCell + " để lịch tự động dùng task này.";
+      element("ticket-formula").value = result.ticketFormula;
+      element("sheet-link").href = result.sheetUrl;
+      element("empty").hidden = true;
+      element("task-created").hidden = false;
+      setBusy(false);
+      message(result.created ? "Đã tạo và xác minh task." : "Đã tìm thấy task đúng ca.");
+      element("preview-title").focus();
+    }
+
+    element("copy-ticket").addEventListener("click", async () => {
+      const input = element("ticket-formula");
+      try {
+        await navigator.clipboard.writeText(input.value);
+        message("Đã sao chép công thức Ticket.");
+      } catch (_) {
+        input.select();
+        message("Đã chọn công thức. Hãy bấm Sao chép trên điện thoại.");
+      }
+    });
+
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (pending) return;
+      clearPreview();
+      if (!globalThis.google?.script?.run) {
+        message("Trang này là bản xem trước giao diện. Hãy mở URL Apps Script đã triển khai để đọc Sheets và tạo bản nháp.", true);
+        return;
+      }
+      const mode = element("mode").value;
+      const payload = { date: element("date").value, report: element("report").value,
+        start: element("start").value, stock: element("stock").value, test: element("test-task").checked };
+      setBusy(true);
+      if (mode === "task") {
+        message("Đang tra lịch và kiểm tra task đã có…");
+        google.script.run.withFailureHandler(failure).withSuccessHandler(renderTask).createDutyTask(payload);
+      } else {
+        message("Đang kiểm tra báo cáo, lịch trực và dữ liệu OpenProject…");
+        const request = google.script.run.withFailureHandler(failure)
+          .withSuccessHandler(draft => renderDraft(draft, payload));
+        if (mode === "opening") request.previewOpening(payload);
+        else request.previewActivity(payload);
+      }
+    });
+
+    element("demo").addEventListener("click", () => {
+      if (pending || !element("date").reportValidity()) return;
+      clearPreview();
+      if (!globalThis.google?.script?.run) {
+        message("Hãy mở URL Apps Script đã triển khai để xem thử.", true);
+        return;
+      }
+      setBusy(true);
+      message("Đang tra task [TEST] của ca tối…");
+      google.script.run.withFailureHandler(failure).withSuccessHandler(renderDraft)
+        .previewDemo(element("date").value);
+    });
+
+    publishButton.addEventListener("click", () => {
+      if (pending || !approved) return;
+      const chosen = approved;
+      setBusy(true);
+      message("Đang kiểm tra lại và ghi vào OpenProject…");
+      const request = google.script.run.withFailureHandler(failure).withSuccessHandler(result => {
+        approved = null;
+        setBusy(false);
+        message("");
+        const notification = element("result");
+        notification.textContent = chosen.kind === "opening"
+          ? "Đã ghi và xác minh mô tả đầu ca. "
+          : "Đã đăng và xác minh Activity #" + result.activityId + ". ";
+        const link = document.createElement("a");
+        link.href = result.taskUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Mở task";
+        notification.append(link);
+        notification.hidden = false;
+      });
+      if (chosen.kind === "opening") request.publishOpening(chosen.payload, chosen.id);
+      else request.publishActivity(chosen.payload, chosen.id);
+    });
+  </script>
+</body>
+</html>
